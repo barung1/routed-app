@@ -3,9 +3,11 @@ import { Link, useNavigate, useLocation } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import logo from '../assets/logo.png'
 import api from '../api/client'
-import { PlaceAutocomplete, type PlaceSuggestion } from '../components/PlaceAutocomplete'
-import { TripMap } from '../components/TripMap'
+import { MapboxPlaceAutocomplete, type MapboxPlaceResult } from '../components/MapboxPlaceAutocomplete'
+import { TripRoutePreviewMap } from '../components/TripRoutePreviewMap'
 import type { InterestRecord } from './Explore'
+import { DayPicker, type DateRange } from 'react-day-picker'
+import 'react-day-picker/dist/style.css'
 
 /* ── types ── */
 interface UserBasic {
@@ -83,6 +85,8 @@ const emptyForm = {
   fromLng: null as number | null,
   toLat: null as number | null,
   toLng: null as number | null,
+  fromPlaceId: '' as string | null,
+  toPlaceId: '' as string | null,
   startDate: '',
   endDate: '',
   travelMode: '',
@@ -106,6 +110,13 @@ const getGreeting = () => {
   return { text: 'Good Evening', emoji: '🌙' }
 }
 
+const toIsoDate = (d: Date) => {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
 /* ════════════════════════════════════════════════ */
 const Dashboard: React.FC = () => {
   const [profileOpen, setProfileOpen] = useState(false)
@@ -113,10 +124,21 @@ const Dashboard: React.FC = () => {
   const [tripForm, setTripForm] = useState({ ...emptyForm })
   const dropdownRef = useRef<HTMLDivElement>(null)
   const tripFormRef = useRef<HTMLDivElement>(null)
+  const datePickerRef = useRef<HTMLDivElement>(null)
+  const interestRef = useRef<HTMLDivElement>(null)
   const navigate = useNavigate()
   const location = useLocation()
   const greeting = getGreeting()
+  const currentUser = (() => {
+    try { return JSON.parse(localStorage.getItem('routed_user') || 'null') } catch { return null }
+  })() as { username?: string } | null
+  const displayName = currentUser?.username ? `@${currentUser.username}` : 'to Routed'
   const [creatingTrip, setCreatingTrip] = useState(false)
+  const [datePickerOpen, setDatePickerOpen] = useState(false)
+  const [dateRange, setDateRange] = useState<DateRange | undefined>(undefined)
+  const [interestSuggestions, setInterestSuggestions] = useState<string[]>([])
+  const [interestQuery, setInterestQuery] = useState('')
+  const [interestDropdownOpen, setInterestDropdownOpen] = useState(false)
 
   /* ── Recommendations (pending matches from the backend) ── */
   const [recommendations, setRecommendations] = useState<MatchDetail[]>([])
@@ -151,14 +173,13 @@ const Dashboard: React.FC = () => {
     try {
       const res = await api.get('/matches/me', { params: { limit: 100 } })
       const allMatches = res.data as MatchDetail[]
-      // Show pending matches + matches where only the OTHER user has accepted (waiting for me)
-      setRecommendations(allMatches.filter((m) => {
-        if (m.status === 'pending') return true
-        // Show as recommendation if the other user accepted but I haven't yet
-        if (m.isUserA && m.status === 'user_b_accepted') return true
-        if (!m.isUserA && m.status === 'user_a_accepted') return true
-        return false
-      }))
+      // Keep all active (not-finalized) matches visible in Recs so both users can see progress.
+      // Finalized statuses:
+      // - both_accepted -> appears in Matches page
+      // - rejected -> appears in Messages
+      setRecommendations(
+        allMatches.filter((m) => m.status !== 'both_accepted' && m.status !== 'rejected'),
+      )
 
       // Auto-generate messages for rejected & both_accepted matches
       const user = getCurrentUser()
@@ -216,6 +237,28 @@ const Dashboard: React.FC = () => {
       setRecommendations([])
     } finally {
       setRecLoading(false)
+    }
+  }, [])
+
+  const loadInterestSuggestions = useCallback(async () => {
+    try {
+      const [a, b] = await Promise.allSettled([api.get('/trips/'), api.get('/trips/me')])
+      const all: any[] = []
+      if (a.status === 'fulfilled' && Array.isArray(a.value.data)) all.push(...a.value.data)
+      if (b.status === 'fulfilled' && Array.isArray(b.value.data)) all.push(...b.value.data)
+      const set = new Set<string>()
+      for (const t of all) {
+        const tags = Array.isArray(t?.interests) ? t.interests : []
+        for (const tag of tags) {
+          if (typeof tag === 'string') {
+            const cleaned = tag.trim()
+            if (cleaned) set.add(cleaned)
+          }
+        }
+      }
+      setInterestSuggestions(Array.from(set).sort((x, y) => x.localeCompare(y)).slice(0, 250))
+    } catch {
+      setInterestSuggestions([])
     }
   }, [])
 
@@ -432,8 +475,13 @@ const Dashboard: React.FC = () => {
   /* close dropdowns on outside click */
   useEffect(() => {
     const handler = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) setProfileOpen(false)
-      if (tripFormRef.current && !tripFormRef.current.contains(e.target as Node)) setTripFormOpen(false)
+      const target = e.target as Node
+      if (dropdownRef.current && !dropdownRef.current.contains(target)) setProfileOpen(false)
+
+      // Close popovers independently without dismissing the whole form.
+      // This prevents users from losing progress while they click around.
+      if (datePickerRef.current && !datePickerRef.current.contains(target)) setDatePickerOpen(false)
+      if (interestRef.current && !interestRef.current.contains(target)) setInterestDropdownOpen(false)
     }
     document.addEventListener('mousedown', handler)
     return () => document.removeEventListener('mousedown', handler)
@@ -453,22 +501,63 @@ const Dashboard: React.FC = () => {
     setTripForm((prev) => ({ ...prev, [name]: value }))
   }
 
-  const handleFromPlaceSelect = (place: PlaceSuggestion | null) => {
+  const handleFromPlaceSelect = (place: MapboxPlaceResult | null) => {
     setTripForm((prev) => ({
       ...prev,
       fromPlace: place?.display_name ?? '',
       fromLat: place?.lat ?? null,
-      fromLng: place?.lon ?? null,
+      fromLng: place?.lng ?? null,
+      fromPlaceId: place?.placeId ?? null,
     }))
   }
 
-  const handleToPlaceSelect = (place: PlaceSuggestion | null) => {
+  const handleToPlaceSelect = (place: MapboxPlaceResult | null) => {
     setTripForm((prev) => ({
       ...prev,
       toPlace: place?.display_name ?? '',
       toLat: place?.lat ?? null,
-      toLng: place?.lon ?? null,
+      toLng: place?.lng ?? null,
+      toPlaceId: place?.placeId ?? null,
     }))
+  }
+
+  const applyDateRange = (range: DateRange | undefined) => {
+    setDateRange(range)
+    if (range?.from) {
+      setTripForm((p) => ({ ...p, startDate: toIsoDate(range.from as Date) }))
+    }
+    if (range?.to) {
+      setTripForm((p) => ({ ...p, endDate: toIsoDate(range.to as Date) }))
+      setDatePickerOpen(false)
+    } else {
+      setTripForm((p) => ({ ...p, endDate: '' }))
+    }
+  }
+
+  const currentInterestToken = () => {
+    const raw = tripForm.interests || ''
+    const parts = raw.split(',').map((s) => s.trim())
+    return parts[parts.length - 1] || ''
+  }
+
+  const insertInterestSuggestion = (s: string) => {
+    const raw = tripForm.interests || ''
+    const endsWithComma = /,\s*$/.test(raw)
+    const parts = raw.split(',').map((x) => x.trim()).filter(Boolean)
+
+    const lowerSet = new Set(parts.map((p) => p.toLowerCase()))
+    if (lowerSet.has(s.toLowerCase())) {
+      setInterestDropdownOpen(false)
+      return
+    }
+
+    const nextParts = [...parts]
+    if (nextParts.length === 0) nextParts.push(s)
+    else if (endsWithComma) nextParts.push(s)
+    else nextParts[nextParts.length - 1] = s
+
+    setTripForm((p) => ({ ...p, interests: `${nextParts.join(', ')}, ` }))
+    setInterestDropdownOpen(false)
   }
 
   const handleCreateTrip = async () => {
@@ -487,6 +576,8 @@ const Dashboard: React.FC = () => {
         fromLng: tripForm.fromLng ?? null,
         toLat: tripForm.toLat ?? null,
         toLng: tripForm.toLng ?? null,
+        fromMapboxPlaceId: tripForm.fromPlaceId || null,
+        toMapboxPlaceId: tripForm.toPlaceId || null,
         modeOfTravel: tripForm.travelMode ? tripForm.travelMode.toLowerCase() : null,
         budget: tripForm.budget ? parseFloat(tripForm.budget) : null,
         interests: tripForm.interests ? tripForm.interests.split(',').map((s) => s.trim()).filter(Boolean) : [],
@@ -517,7 +608,7 @@ const Dashboard: React.FC = () => {
 
   /* ── render ── */
   return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-50 via-white to-brand-50/50">
+    <div className="min-h-screen bg-slate-50">
 
       {/* ── Toast notification ── */}
       <AnimatePresence>
@@ -541,7 +632,7 @@ const Dashboard: React.FC = () => {
 
       {/* ═══════════ HEADER ═══════════ */}
       <header className="w-full sticky top-0 z-30 backdrop-blur-md bg-white/80 border-b border-gray-200/60">
-        <div className="max-w-7xl mx-auto px-4 md:px-8 flex items-center h-16 justify-between">
+        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 flex items-center h-16 justify-between">
           {/* Logo */}
           <Link to="/dashboard" className="flex items-center gap-2 shrink-0" aria-label="Routed home">
             <img src={logo} alt="Routed logo" className="h-35 w-auto object-contain" />
@@ -599,7 +690,7 @@ const Dashboard: React.FC = () => {
       </header>
 
       {/* ═══════════ MAIN ═══════════ */}
-      <main className="max-w-6xl mx-auto px-4 md:px-8 py-8">
+      <main className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
 
         {/* ── Greeting banner ── */}
         <motion.div {...fadeUp(0)} className="mb-8">
@@ -607,7 +698,7 @@ const Dashboard: React.FC = () => {
             <div className="absolute -top-10 -right-10 w-40 h-40 bg-white/10 rounded-full blur-2xl" />
             <div className="absolute -bottom-8 -left-8 w-32 h-32 bg-white/10 rounded-full blur-xl" />
             <p className="text-sm font-medium text-white/90 mb-1">{greeting.emoji} {greeting.text}</p>
-            <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">Welcome back to Routed</h1>
+            <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">Welcome back {displayName}</h1>
             {/* <p className="mt-2 text-indigo-100 text-sm md:text-base max-w-lg mx-auto">Plan trips, find travel partners, and explore the world together.</p> */}
           </div>
         </motion.div>
@@ -636,12 +727,12 @@ const Dashboard: React.FC = () => {
         */}
 
         {/* ── Two-column cards ── */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 items-start">
+        <div className={`grid grid-cols-1 gap-8 items-start ${tripFormOpen ? '' : 'lg:grid-cols-2'}`}>
 
           {/* ═══ MY TRIPS ═══ */}
           <motion.div
             {...fadeUp(0.2)}
-            className="bg-white/70 backdrop-blur-sm rounded-3xl shadow-lg border border-gray-200/60 p-6 hover:shadow-xl transition-shadow min-h-[28rem]"
+            className="rounded-3xl min-h-[28rem]"
           >
             <h3 className="text-lg font-bold text-gray-900 mb-5 flex items-center gap-2">
               <span className="w-9 h-9 rounded-xl bg-brand-100 text-brand-600 flex items-center justify-center text-lg">🧳</span>
@@ -655,7 +746,7 @@ const Dashboard: React.FC = () => {
                   whileHover={{ scale: 1.01 }}
                   whileTap={{ scale: 0.98 }}
                   onClick={() => setTripFormOpen((p) => !p)}
-                  className="flex items-center gap-4 w-full p-4 rounded-2xl border-2 border-dashed border-brand-300 bg-brand-50/80 hover:bg-brand-100/80 transition-all group text-left"
+                  className="flex items-center gap-4 w-full px-5 py-4 rounded-2xl border border-dashed border-brand-300 bg-white hover:bg-brand-50 transition-all group text-left shadow-sm"
                 >
                   <span className="w-11 h-11 rounded-full bg-gradient-to-br from-brand-500 to-brand-600 text-white flex items-center justify-center text-xl font-bold shadow-md group-hover:shadow-lg group-hover:scale-110 transition-all">+</span>
                   <div>
@@ -672,74 +763,245 @@ const Dashboard: React.FC = () => {
                       animate={{ opacity: 1, y: 0, scale: 1 }}
                       exit={{ opacity: 0, y: -8, scale: 0.98 }}
                       transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] as [number, number, number, number] }}
-                      className="mt-3 bg-white rounded-2xl shadow-lg border border-gray-200 p-6"
+                      className="mt-4 bg-white rounded-3xl shadow-lg border border-gray-200 p-6 lg:p-7"
                     >
                       <h4 className="text-base font-bold text-gray-900 mb-4 flex items-center gap-2">
                         <span className="w-6 h-6 rounded-md bg-brand-100 text-brand-600 flex items-center justify-center text-xs">✈️</span>
                         Create a New Trip
                       </h4>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <PlaceAutocomplete
-                          label="From Place"
-                          value={tripForm.fromPlace}
-                          onChange={handleFromPlaceSelect}
-                          placeholder="e.g. New York, Toronto"
-                        />
-                        <PlaceAutocomplete
-                          label="To Place"
-                          value={tripForm.toPlace}
-                          onChange={handleToPlaceSelect}
-                          placeholder="e.g. Paris, Montreal"
-                        />
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-600 mb-1">Start Date</label>
-                          <input type="date" name="startDate" value={tripForm.startDate} onChange={handleTripField}
-                            className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition" />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-600 mb-1">End Date</label>
-                          <input type="date" name="endDate" value={tripForm.endDate} onChange={handleTripField}
-                            className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition" />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-600 mb-1">Mode of Travel</label>
-                          <select name="travelMode" value={tripForm.travelMode} onChange={handleTripField}
-                            className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition">
-                            <option value="" disabled>Select mode</option>
-                            {TRAVEL_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold text-gray-600 mb-1">Budget</label>
-                          <div className="flex gap-2">
-                            <select name="currency" value={tripForm.currency} onChange={handleTripField}
-                              className="w-24 px-2 py-2.5 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition">
-                              {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
-                            </select>
-                            <input type="number" name="budget" value={tripForm.budget} onChange={handleTripField} placeholder="Amount" min="0"
-                              className="flex-1 px-3 py-2.5 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition" />
-                          </div>
-                        </div>
-                        {tripForm.fromLat != null && tripForm.fromLng != null && tripForm.toLat != null && tripForm.toLng != null && (
-                          <div className="sm:col-span-2">
-                            <label className="block text-xs font-semibold text-gray-600 mb-1">Route Preview</label>
-                            <TripMap
-                              from={{ lat: tripForm.fromLat, lng: tripForm.fromLng, name: tripForm.fromPlace || 'From' }}
-                              to={{ lat: tripForm.toLat, lng: tripForm.toLng, name: tripForm.toPlace || 'To' }}
-                              height="200px"
+                      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] gap-6 lg:gap-8">
+                        {/* Left: form */}
+                        <div className="space-y-4">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <MapboxPlaceAutocomplete
+                              label="From"
+                              value={tripForm.fromPlace}
+                              onChange={handleFromPlaceSelect}
+                              placeholder="e.g. New York, Toronto"
+                            />
+                            <MapboxPlaceAutocomplete
+                              label="To"
+                              value={tripForm.toPlace}
+                              onChange={handleToPlaceSelect}
+                              placeholder="e.g. Paris, Montreal"
                             />
                           </div>
-                        )}
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold text-gray-600 mb-1">Interests</label>
-                          <input type="text" name="interests" value={tripForm.interests} onChange={handleTripField} placeholder="e.g. hiking, food, museums"
-                            className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition" />
+
+                          {/* Date range picker */}
+                          <div className="relative" ref={datePickerRef}>
+                            <label className="block text-xs font-semibold text-gray-600 mb-1">Dates</label>
+                            <button
+                              type="button"
+                              onClick={() => setDatePickerOpen((p) => !p)}
+                              className="w-full px-4 py-3 rounded-2xl border border-gray-200 bg-gray-50 hover:bg-white transition flex items-center justify-between text-sm"
+                            >
+                              <span className="text-gray-800 font-medium">
+                                {tripForm.startDate && tripForm.endDate
+                                  ? `${tripForm.startDate} → ${tripForm.endDate}`
+                                  : tripForm.startDate
+                                    ? `${tripForm.startDate} → Select end date`
+                                    : 'Select start and end date'}
+                              </span>
+                              <span className="text-gray-400">📅</span>
+                            </button>
+                            {datePickerOpen && (
+                              <div className="absolute z-50 mt-2 w-[min(720px,100%)]">
+                                <div className="rounded-3xl overflow-hidden shadow-2xl border border-gray-200 bg-white">
+                                  <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+                                    <div className="font-semibold text-gray-900">Select travel dates</div>
+                                    <button
+                                      type="button"
+                                      className="px-3 py-1.5 rounded-xl bg-gray-100 hover:bg-gray-200 transition text-sm text-gray-700"
+                                      onClick={() => setDatePickerOpen(false)}
+                                    >
+                                      Done
+                                    </button>
+                                  </div>
+                                  <div className="px-4 py-4 bg-white">
+                                    <DayPicker
+                                      mode="range"
+                                      numberOfMonths={2}
+                                      selected={dateRange}
+                                      onSelect={(r) => applyDateRange(r)}
+                                      captionLayout="dropdown"
+                                      styles={{
+                                        caption_label: { fontWeight: 700, color: '#0f172a' },
+                                        months: { display: 'flex', gap: 28, justifyContent: 'space-between' },
+                                        month: { padding: 0 },
+                                        head_cell: { fontSize: 12, fontWeight: 700, color: '#64748b' },
+                                        weekday: { fontSize: 12, fontWeight: 600, color: '#64748b' },
+                                        day: {
+                                          width: 36,
+                                          height: 36,
+                                          fontSize: 13,
+                                          borderRadius: 999,
+                                        },
+                                        day_range_middle: {
+                                          backgroundColor: 'rgba(37,99,235,0.16)',
+                                          color: '#0f172a',
+                                          borderRadius: 0,
+                                        },
+                                        day_range_start: {
+                                          backgroundColor: '#2563eb',
+                                          color: '#ffffff',
+                                          borderTopLeftRadius: 999,
+                                          borderBottomLeftRadius: 999,
+                                        },
+                                        day_range_end: {
+                                          backgroundColor: '#2563eb',
+                                          color: '#ffffff',
+                                          borderTopRightRadius: 999,
+                                          borderBottomRightRadius: 999,
+                                        },
+                                        day_selected: {
+                                          backgroundColor: '#2563eb',
+                                          color: '#ffffff',
+                                          borderRadius: 999,
+                                        },
+                                        day_today: {
+                                          border: '1px solid rgba(37,99,235,0.55)',
+                                          borderRadius: 999,
+                                        },
+                                      }}
+                                      modifiersStyles={{
+                                        range_start: {
+                                          backgroundColor: '#2563eb',
+                                          color: '#ffffff',
+                                          borderTopLeftRadius: 999,
+                                          borderBottomLeftRadius: 999,
+                                        },
+                                        range_end: {
+                                          backgroundColor: '#2563eb',
+                                          color: '#ffffff',
+                                          borderTopRightRadius: 999,
+                                          borderBottomRightRadius: 999,
+                                        },
+                                        range_middle: {
+                                          backgroundColor: 'rgba(37,99,235,0.16)',
+                                          color: '#0f172a',
+                                          borderRadius: 0,
+                                        },
+                                        selected: {
+                                          backgroundColor: '#2563eb',
+                                          color: '#ffffff',
+                                          borderRadius: 999,
+                                        },
+                                        today: {
+                                          border: '1px solid rgba(37,99,235,0.55)',
+                                          borderRadius: 999,
+                                        },
+                                      }}
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div>
+                              <label className="block text-xs font-semibold text-gray-600 mb-1">Mode of travel</label>
+                              <select
+                                name="travelMode"
+                                value={tripForm.travelMode}
+                                onChange={handleTripField}
+                                className="w-full px-3 py-3 border border-gray-200 rounded-2xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition"
+                              >
+                                <option value="" disabled>Select mode</option>
+                                {TRAVEL_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-xs font-semibold text-gray-600 mb-1">Budget</label>
+                              <div className="flex gap-2">
+                                <select
+                                  name="currency"
+                                  value={tripForm.currency}
+                                  onChange={handleTripField}
+                                  className="w-24 px-2 py-3 border border-gray-200 rounded-2xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition"
+                                >
+                                  {CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                                </select>
+                                <input
+                                  type="number"
+                                  name="budget"
+                                  value={tripForm.budget}
+                                  onChange={handleTripField}
+                                  placeholder="Amount"
+                                  min="0"
+                                  className="flex-1 px-3 py-3 border border-gray-200 rounded-2xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition"
+                                />
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Interests with typeahead */}
+                          <div className="relative" ref={interestRef}>
+                            <label className="block text-xs font-semibold text-gray-600 mb-1">Interests</label>
+                            <input
+                              type="text"
+                              name="interests"
+                              value={tripForm.interests}
+                              onChange={(e) => {
+                                handleTripField(e)
+                                setInterestQuery(currentInterestToken().toLowerCase())
+                                setInterestDropdownOpen(true)
+                              }}
+                              onFocus={() => {
+                                setInterestDropdownOpen(true)
+                                if (interestSuggestions.length === 0) loadInterestSuggestions()
+                                setInterestQuery(currentInterestToken().toLowerCase())
+                              }}
+                              onBlur={() => setTimeout(() => setInterestDropdownOpen(false), 120)}
+                              placeholder="e.g. hiking, food, museums"
+                              className="w-full px-4 py-3 border border-gray-200 rounded-2xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition"
+                            />
+                            {interestDropdownOpen && interestSuggestions.length > 0 && (
+                              <div className="absolute z-40 mt-2 w-full rounded-2xl border border-gray-200 bg-white shadow-xl overflow-hidden">
+                                <div className="max-h-52 overflow-auto p-1">
+                                  {interestSuggestions
+                                    .filter((s) => (interestQuery ? s.toLowerCase().includes(interestQuery) : true))
+                                    .slice(0, 10)
+                                    .map((s) => (
+                                      <button
+                                        key={s}
+                                        type="button"
+                                        onMouseDown={(e) => e.preventDefault()}
+                                        onClick={() => insertInterestSuggestion(s)}
+                                        className="w-full text-left px-3 py-2 rounded-xl hover:bg-brand-50 text-sm text-gray-700"
+                                      >
+                                        {s}
+                                      </button>
+                                    ))}
+                                </div>
+                                <div className="px-3 py-2 text-xs text-gray-500 border-t border-gray-100">
+                                  Suggestions from existing trips
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold text-gray-600 mb-1">Description</label>
+                            <textarea
+                              name="description"
+                              value={tripForm.description}
+                              onChange={handleTripField}
+                              rows={4}
+                              placeholder="Tell others about your trip plans…"
+                              className="w-full px-4 py-3 border border-gray-200 rounded-2xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition resize-none"
+                            />
+                          </div>
                         </div>
-                        <div className="sm:col-span-2">
-                          <label className="block text-xs font-semibold text-gray-600 mb-1">Description</label>
-                          <textarea name="description" value={tripForm.description} onChange={handleTripField} rows={3} placeholder="Tell others about your trip plans…"
-                            className="w-full px-3 py-2.5 border border-gray-200 rounded-xl text-sm bg-gray-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500 transition resize-none" />
+
+                        {/* Right: live map */}
+                        <div className="hidden lg:block">
+                          <TripRoutePreviewMap
+                            height="460px"
+                            from={{ lat: tripForm.fromLat, lng: tripForm.fromLng, name: tripForm.fromPlace || 'From' }}
+                            to={{ lat: tripForm.toLat, lng: tripForm.toLng, name: tripForm.toPlace || 'To' }}
+                          />
                         </div>
                       </div>
 
@@ -844,6 +1106,12 @@ const Dashboard: React.FC = () => {
                   <div className="space-y-3 flex-1 overflow-y-auto max-h-[26rem]">
                     {recommendations.slice(0, 10).map((match) => {
                       const isActing = recActionLoading === match.id
+                      const iAccepted =
+                        (match.isUserA && match.status === 'user_a_accepted') ||
+                        (!match.isUserA && match.status === 'user_b_accepted')
+                      const otherAccepted =
+                        (match.isUserA && match.status === 'user_b_accepted') ||
+                        (!match.isUserA && match.status === 'user_a_accepted')
                       const sharedInterests = (match.myTrip.interests || []).filter((i) =>
                         (match.otherTrip.interests || []).includes(i)
                       )
@@ -870,11 +1138,11 @@ const Dashboard: React.FC = () => {
                             <p className="text-xs text-amber-600 font-bold shrink-0">⭐ {match.score.toFixed(0)}%</p>
                             <div className="flex items-center gap-1.5 shrink-0">
                               <button
-                                disabled={isActing}
+                                disabled={isActing || iAccepted}
                                 onClick={(e) => { e.stopPropagation(); handleRecAccept(match) }}
                                 className="text-[11px] font-semibold px-2.5 py-1.5 rounded-lg bg-brand-100 text-brand-700 border border-brand-200 hover:bg-brand-200 transition disabled:opacity-50"
                                 title="Accept — I'm interested in traveling together"
-                              >{isActing ? '…' : '✓ Accept'}</button>
+                              >{isActing ? '…' : iAccepted ? '✓ Accepted' : '✓ Accept'}</button>
                               <button
                                 disabled={isActing}
                                 onClick={(e) => { e.stopPropagation(); handleRecDecline(match) }}
@@ -883,6 +1151,11 @@ const Dashboard: React.FC = () => {
                               >{isActing ? '…' : '✗'}</button>
                             </div>
                           </div>
+                          {iAccepted && !otherAccepted && (
+                            <p className="mt-1 ml-[52px] text-[10px] font-medium text-brand-600">
+                              Waiting for @{match.otherUser.username} to accept.
+                            </p>
+                          )}
                           {/* Row 2: Match details — why you matched */}
                           <div className="mt-2 ml-[52px] space-y-1">
                             <p className="text-[11px] text-gray-500">

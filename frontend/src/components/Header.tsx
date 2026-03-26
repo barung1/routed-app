@@ -25,7 +25,7 @@ const Header: React.FC = () => {
           : 'bg-white/90 backdrop-blur-md border-b border-slate-200/80 shadow-sm text-slate-900'
       }`}
     >
-      <div className="max-w-7xl mx-auto px-4 md:px-8">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center h-16 justify-between">
           <Link to="/" className="flex items-center gap-2 shrink-0" aria-label="Routed home">
             <img src={logo} alt="Routed" className="h-9 md:h-10 w-auto object-contain" />

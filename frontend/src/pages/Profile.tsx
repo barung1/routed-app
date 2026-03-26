@@ -425,7 +425,7 @@ const Profile: React.FC = () => {
       
       {/* ═══════════ HEADER ═══════════ */}
       <header className="w-full sticky top-0 z-30 backdrop-blur-md bg-white/80 border-b border-gray-200/60">
-        <div className="max-w-7xl mx-auto px-4 md:px-8 flex items-center h-16 justify-between">
+        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 flex items-center h-16 justify-between">
           {/* Logo */}
           <Link to="/dashboard" className="flex items-center gap-2 shrink-0" aria-label="Routed home">
             <img src={logo} alt="Routed logo" className="h-35 w-auto object-contain" />
@@ -503,7 +503,7 @@ const Profile: React.FC = () => {
       </header>
 
       {/* ── Back to Dashboard ── */}
-      <div className="max-w-4xl mx-auto px-4 md:px-8 pt-4">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 pt-4">
         <Link to="/dashboard" className="inline-flex items-center gap-2 text-brand-600 hover:text-brand-800 text-sm font-medium transition">
           <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
           Back to Dashboard
@@ -511,7 +511,7 @@ const Profile: React.FC = () => {
       </div>
 
       {/* ═══════════ MAIN ═══════════ */}
-      <main className="max-w-4xl mx-auto px-4 md:px-8 py-8">
+      <main className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
         
         {/* ── Profile Card ── */}
         <motion.div {...fadeUp(0)} className="bg-white rounded-3xl shadow-xl border border-gray-100 overflow-hidden">

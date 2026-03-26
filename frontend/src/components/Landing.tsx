@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion } from 'framer-motion'
-import { PlaceAutocomplete } from './PlaceAutocomplete'
+import { MapboxPlaceAutocomplete } from './MapboxPlaceAutocomplete'
 import { LandingMap } from './LandingMap'
 import './landing.css'
 import logo from '../assets/logo.png'
@@ -144,7 +144,7 @@ const Landing: React.FC = () => {
             <form onSubmit={handleSearch} className="max-w-xl mx-auto mb-8">
               <div className="flex flex-col sm:flex-row gap-3">
                 <div className="flex-1 min-w-0">
-                  <PlaceAutocomplete
+                  <MapboxPlaceAutocomplete
                     value={searchQuery}
                     onChange={(p) => handlePlaceChange(p ? { display_name: p.display_name } : null)}
                     onQueryChange={handleQueryChange}

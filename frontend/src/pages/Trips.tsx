@@ -264,7 +264,7 @@ const Trips: React.FC = () => {
         <div className="absolute -top-16 -right-16 w-56 h-56 bg-white/10 rounded-full blur-3xl" />
         <div className="absolute -bottom-12 -left-12 w-44 h-44 bg-white/10 rounded-full blur-2xl" />
 
-        <div className="max-w-6xl mx-auto relative">
+        <div className="max-w-[1400px] mx-auto relative px-4 sm:px-6 lg:px-8">
           <motion.div {...fadeUp(0)}>
             <div className="flex items-start justify-between">
               <div className="flex-1 text-center">
@@ -289,7 +289,7 @@ const Trips: React.FC = () => {
       </div>
 
       {/* ── Tab bar ── */}
-      <div className="max-w-6xl mx-auto px-4 md:px-8 -mt-8">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 -mt-8">
         <motion.div {...fadeUp(0.1)} className="flex gap-2 bg-white/80 backdrop-blur-md rounded-2xl shadow-lg border border-gray-200/60 p-1.5">
           {tabs.map((tab) => (
             <button
@@ -314,7 +314,7 @@ const Trips: React.FC = () => {
       </div>
 
       {/* ── Content ── */}
-      <main className="max-w-6xl mx-auto px-4 md:px-8 py-8">
+      <main className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <AnimatePresence mode="wait">
 
           {/* ═══════ MY TRIPS TAB ═══════ */}

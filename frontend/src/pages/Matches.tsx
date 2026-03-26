@@ -33,6 +33,9 @@ interface MatchExplanation {
   shared_interests: string[]
   overlap_days: number
   budget_similarity: number
+  score_components?: Record<string, number> | null
+  score_weights?: Record<string, number> | null
+  why_this_match?: string | null
 }
 
 interface MatchDetail {
@@ -176,7 +179,7 @@ const Matches: React.FC = () => {
         <div className="absolute -top-16 -right-16 w-56 h-56 bg-white/10 rounded-full blur-3xl" />
         <div className="absolute -bottom-12 -left-12 w-44 h-44 bg-white/10 rounded-full blur-2xl" />
 
-        <div className="max-w-6xl mx-auto relative text-center">
+        <div className="max-w-[1400px] mx-auto relative text-center px-4 sm:px-6 lg:px-8">
           <motion.div {...fadeUp(0)}>
             <Link to="/dashboard" className="inline-flex items-center gap-2 text-brand-200 hover:text-white text-sm font-medium mb-4 transition">
               <svg xmlns="http://www.w3.org/2000/svg" className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 18l-6-6 6-6" /></svg>
@@ -191,7 +194,7 @@ const Matches: React.FC = () => {
       </div>
 
       {/* ── Stats bar ── */}
-      <div className="max-w-6xl mx-auto px-4 md:px-8 -mt-8">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 -mt-8">
         <motion.div {...fadeUp(0.1)} className="bg-white/90 backdrop-blur-md rounded-2xl shadow-lg border border-gray-200/60 p-4 flex items-center gap-4 flex-wrap">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-brand-600 bg-brand-50 px-3 py-1.5 rounded-lg">
             🤝 {matches.length} matched trip{matches.length !== 1 ? 's' : ''}
@@ -209,7 +212,7 @@ const Matches: React.FC = () => {
       </div>
 
       {/* ── Content ── */}
-      <main className="max-w-6xl mx-auto px-4 md:px-8 py-6 pb-20">
+      <main className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-20">
         {loading ? (
           <div className="flex items-center justify-center py-20">
             <div className="w-8 h-8 border-4 border-brand-200 border-t-brand-600 rounded-full animate-spin" />
@@ -365,6 +368,12 @@ const Matches: React.FC = () => {
                         {((match.explanation.shared_interests?.length ?? 0) > 0 || match.explanation.overlap_days > 0) && match.explanation.budget_similarity >= 0.7 && ' · '}
                         {match.explanation.budget_similarity >= 0.7 && (
                           <span>similar budgets</span>
+                        )}
+                        {match.explanation.why_this_match && (
+                          <>
+                            {' · '}
+                            <span className="text-gray-500">{match.explanation.why_this_match}</span>
+                          </>
                         )}
                       </div>
                     )}

@@ -15,6 +15,10 @@ class TripCreateModel(BaseModel):
 	fromLng: float | None = None
 	toLat: float | None = None
 	toLng: float | None = None
+	fromGooglePlaceId: str | None = None
+	toGooglePlaceId: str | None = None
+	fromMapboxPlaceId: str | None = None
+	toMapboxPlaceId: str | None = None
 	modeOfTravel: TravelMode | None = None
 	budget: float | None = None
 	interests: list[str] = []
@@ -32,10 +36,25 @@ class TripUpdateModel(BaseModel):
 	fromLng: float | None = None
 	toLat: float | None = None
 	toLng: float | None = None
+	fromGooglePlaceId: str | None = None
+	toGooglePlaceId: str | None = None
+	fromMapboxPlaceId: str | None = None
+	toMapboxPlaceId: str | None = None
 	modeOfTravel: TravelMode | None = None
 	budget: float | None = None
 	interests: list[str] | None = None
 	description: str | None = None
+
+
+class TripMapItemModel(BaseModel):
+	"""Minimal trip fields for map pins (all trips with location)."""
+	id: UUID
+	toLat: float | None = None
+	toLng: float | None = None
+	fromLat: float | None = None
+	fromLng: float | None = None
+	toPlace: str | None = None
+	fromPlace: str | None = None
 
 
 class TripPublicModel(BaseModel):

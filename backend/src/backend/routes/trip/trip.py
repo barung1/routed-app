@@ -1,11 +1,11 @@
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.orm import selectinload
 
-from backend.api_models.trip import TripCreateModel, TripPublicModel, TripUpdateModel
+from backend.api_models.trip import TripCreateModel, TripMapItemModel, TripPublicModel, TripUpdateModel
 from backend.auth.jwt import get_current_user_id, security, verify_access_token
 from backend.config.db import get_db_session
 from backend.models.location import Location
@@ -15,6 +15,8 @@ from backend.models.trip import Trip, TripStatus
 from backend.models.user import User
 from backend.services.match_service import MatchService
 from backend.config.limiter import limiter
+import os
+import logging
 
 router = APIRouter()
 
@@ -96,6 +98,20 @@ def _get_optional_user_id(
 	return UUID(user_id)
 
 
+def _get_optional_user_id_safe(
+	credentials: HTTPAuthorizationCredentials | None,
+) -> UUID | None:
+	"""Like _get_optional_user_id but never raises; returns None for missing or invalid token."""
+	if credentials is None:
+		return None
+	try:
+		payload = verify_access_token(credentials.credentials)
+		user_id = payload.get("sub")
+		return UUID(user_id) if user_id else None
+	except (HTTPException, ValueError, KeyError):
+		return None
+
+
 def _resolve_location_from_place(
 	to_place: str | None,
 	from_place: str | None,
@@ -154,13 +170,29 @@ def _get_or_create_location_from_coords(
 	lat: float,
 	lng: float,
 	db: Session,
+	mapbox_place_id: str | None = None,
 ) -> UUID:
-	"""Create a Location from autocomplete selection if none exists. Uses destination name as location name."""
+	"""Create or reuse a Location from autocomplete selection if none exists.
+
+	If a Mapbox place ID is provided, we try to reuse an existing Location
+	for consistent matching across trips.
+	"""
+	if mapbox_place_id:
+		existing = db.execute(
+			select(Location).where(Location.mapbox_place_id == mapbox_place_id)
+		).scalars().first()
+		if existing:
+			return existing.id
+
 	position_wkt = f"POINT({lng} {lat})"
 	position = WKTElement(position_wkt, srid=4326)
 	# Use short name: first part before comma (e.g. "Toronto, Ontario, Canada" -> "Toronto")
 	name = display_name.split(",")[0].strip() or display_name[:80]
-	loc = Location(name=name, position=position)
+	loc = Location(
+		name=name,
+		position=position,
+		mapbox_place_id=mapbox_place_id,
+	)
 	db.add(loc)
 	db.flush()
 	return loc.id
@@ -187,7 +219,11 @@ def create_trip(
 		# If we have destination coordinates from autocomplete, create Location on the fly
 		if trip.toPlace and trip.toLat is not None and trip.toLng is not None:
 			location_id = _get_or_create_location_from_coords(
-				trip.toPlace, float(trip.toLat), float(trip.toLng), db
+				trip.toPlace,
+				float(trip.toLat),
+				float(trip.toLng),
+				db,
+				mapbox_place_id=trip.toMapboxPlaceId,
 			)
 		else:
 			# Try to infer location from toPlace or fromPlace using fuzzy name matching
@@ -233,12 +269,23 @@ def create_trip(
 	).scalars().first()
 	
 	# Calculate and store matches for this new trip
+	# We enqueue a background job when available, but we ALSO calculate synchronously as a fallback.
+	# This keeps matching working in dev environments where Celery workers aren't running.
 	try:
 		from backend.workers.tasks import calculate_matches_for_trip_id
 		calculate_matches_for_trip_id.delay(str(new_trip.id))
 	except Exception as e:
-		# Log error but don't fail the trip creation
-		print(f"Warning: Failed to calculate matches: {e}")
+		logging.getLogger(__name__).warning("Failed to enqueue match calculation task: %s", e)
+	
+	# Synchronous, idempotent match calculation (safe even if background job runs too)
+	try:
+		matches_count = MatchService.calculate_matches_for_trip(new_trip, db)
+		if matches_count > 0:
+			db.commit()
+	except Exception as e:
+		# Never fail trip creation because matching failed
+		db.rollback()
+		logging.getLogger(__name__).warning("Synchronous match calculation failed: %s", e)
 	
 	# Sync trip to Neo4j knowledge graph in background
 	try:
@@ -260,16 +307,16 @@ def list_all_trips(
 	credentials: HTTPAuthorizationCredentials | None = Depends(security),
 	db: Session = Depends(get_db_session),
 ) -> list[TripPublicModel]:
-	user_id = _get_optional_user_id(credentials)
+	# Use safe resolver so invalid/expired token is treated as unauthenticated and we still return seed trips
+	user_id = _get_optional_user_id_safe(credentials)
 	trips = db.execute(select(Trip).options(selectinload(Trip.user))).scalars().all()
 
 	if user_id is None:
-		dummy_trips = [
-			trip
-			for trip in trips
-			if trip.user is not None and trip.user.username in EXPLORE_SEED_USERNAMES
-		]
-		return [_to_public(trip) for trip in dummy_trips]
+		# Show public trips for guests: any trip with a user, prefer seed usernames then cap total
+		seed_first = [t for t in trips if t.user and t.user.username in EXPLORE_SEED_USERNAMES]
+		rest = [t for t in trips if t.user and t.user.username not in EXPLORE_SEED_USERNAMES]
+		combined = (seed_first + rest)[:100]
+		return [_to_public(trip) for trip in combined]
 
 	visible_trips = [
 		trip
@@ -277,6 +324,51 @@ def list_all_trips(
 		if (trip.user is None) or (trip.user.id != user_id)
 	]
 	return [_to_public(trip) for trip in visible_trips]
+
+
+@router.get("/map", response_model=list[TripMapItemModel])
+def list_trips_for_map(
+	db: Session = Depends(get_db_session),
+) -> list[TripMapItemModel]:
+	"""Return all trips with a pin position: from/to coords on trip, or destination location's position."""
+	db_schema = (os.getenv("DB_SCHEMA") or "routed").strip()
+	# Defensive: schema is an identifier; ensure it is safe to embed in SQL.
+	if not db_schema.replace("_", "").isalnum():
+		db_schema = "routed"
+	# Use raw SQL so we get location coords via ST_X/ST_Y without relying on to_shape (works in all environments)
+	sql = f"""
+			SELECT t.id, t.from_lat, t.from_lng, t.to_lat, t.to_lng, t.from_place, t.to_place,
+			       ST_X(l.position::geometry) AS loc_lng, ST_Y(l.position::geometry) AS loc_lat
+			FROM {db_schema}.trips t
+			JOIN {db_schema}.locations l ON t.location_id = l.id
+		"""
+	rows = db.execute(text(sql)).fetchall()
+
+	result = []
+	for row in rows:
+		to_lat = float(row.to_lat) if row.to_lat is not None else None
+		to_lng = float(row.to_lng) if row.to_lng is not None else None
+		from_lat = float(row.from_lat) if row.from_lat is not None else None
+		from_lng = float(row.from_lng) if row.from_lng is not None else None
+		if to_lat is None and to_lng is None and row.loc_lat is not None and row.loc_lng is not None:
+			to_lat = float(row.loc_lat)
+			to_lng = float(row.loc_lng)
+		has_to = to_lat is not None and to_lng is not None
+		has_from = from_lat is not None and from_lng is not None
+		if not (has_to or has_from):
+			continue
+		result.append(
+			TripMapItemModel(
+				id=row.id,
+				toLat=to_lat,
+				toLng=to_lng,
+				fromLat=from_lat,
+				fromLng=from_lng,
+				toPlace=row.to_place,
+				fromPlace=row.from_place,
+			)
+		)
+	return result
 
 
 @router.get("/me", response_model=list[TripPublicModel])

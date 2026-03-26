@@ -25,6 +25,7 @@ class Location(Base):
 		server_default=text("gen_random_uuid()"),
 	)
 	name: Mapped[str] = mapped_column(nullable=False)
+	mapbox_place_id: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
 	position: Mapped[WKBElement] = mapped_column(
 		Geography(geometry_type='POINT', srid=4326,spatial_index=True)
 		,nullable=False)

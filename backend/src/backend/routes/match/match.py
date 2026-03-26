@@ -3,6 +3,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import Session, selectinload
+import logging
 
 from backend.api_models.match import (
 	MatchDetailModel,
@@ -18,10 +19,16 @@ from backend.config.db import get_db_session
 from backend.models.match import Match, MatchStatus
 from backend.models.location import Location
 from backend.models.trip import Trip
+from backend.models.trip import TripStatus
 from backend.models.user import User
 from backend.config.limiter import limiter
+from backend.services.match_service import MatchService, MatchWeights
+from backend.services.match_cache import get_cached_my_matches, set_cached_my_matches, invalidate_user_match_caches
+from backend.services.match_feedback import record_match_feedback
+from backend.services.adaptive_weights import update_user_weights
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _get_other_user_id(match: Match, current_user_id: UUID) -> UUID:
@@ -154,10 +161,33 @@ def _build_match_explanation(match: Match, my_trip: Trip, other_trip: Trip) -> M
 	except Exception:
 		pass
 
+	# Component breakdown uses the same scoring as match generation.
+	# For now weights are the defaults; later we’ll swap in adaptive weights.
+	score_result = MatchService.calculate_score(my_trip, other_trip, weights=MatchWeights())
+	components = score_result.components.as_dict()
+	weights = {
+		"overlap": round(score_result.weights.overlap, 3),
+		"interest": round(score_result.weights.interest, 3),
+		"budget": round(score_result.weights.budget, 3),
+	}
+
+	# Simple, user-readable summary (v1). Later we’ll add “better than others” comparisons.
+	top_component = max(components.items(), key=lambda kv: kv[1])[0] if components else None
+	why = None
+	if top_component == "interest" and shared_interests:
+		why = f"Strong interest alignment (e.g., {', '.join(shared_interests[:3])})."
+	elif top_component == "overlap":
+		why = f"High date overlap ({overlap_days} days)."
+	elif top_component == "budget":
+		why = "Budgets are similar."
+
 	return MatchExplanation(
 		shared_interests=shared_interests,
 		overlap_days=overlap_days,
 		budget_similarity=round(budget_sim, 2),
+		score_components={k: round(v, 2) for k, v in components.items()},
+		score_weights=weights,
+		why_this_match=why,
 	)
 
 
@@ -246,6 +276,9 @@ def get_my_matches(
 	match_status: Optional[str] = Query(None, alias="status"),
 	skip: int = Query(0, ge=0),
 	limit: int = Query(10, ge=1, le=100),
+	include_comparisons: bool = Query(True, alias="includeComparisons"),
+	realtime: bool = Query(False, alias="realtime"),
+	persist: bool = Query(False, alias="persist"),
 	db: Session = Depends(get_db_session),
 ) -> list[MatchDetailModel]:
 	"""
@@ -259,6 +292,69 @@ def get_my_matches(
 	Returns matches where current user is either user_a or user_b.
 	"""
 	try:
+		# Optional: realtime compute (hybrid mode). Useful for new users / dynamic preferences.
+		if realtime:
+			# Fetch my PLANNED trips with user relationship loaded
+			my_trips = db.execute(
+				select(Trip)
+				.where(Trip.status == TripStatus.PLANNED)
+				.options(selectinload(Trip.user))
+			).scalars().all()
+			my_trips = [t for t in my_trips if t.user and t.user.id == user_id]
+
+			all_details: list[MatchDetailModel] = []
+			for trip in my_trips:
+				# Candidate retrieval uses SQL prefilters in MatchService
+				cands = MatchService._find_potential_matches(trip, db)
+				ranked = MatchService.rank_candidates(trip, cands)
+
+				# Optionally persist (idempotent) so future requests are fast
+				if persist:
+					for rc in ranked:
+						MatchService._create_match_if_not_exists(trip, rc.other_trip, db)
+					db.commit()
+
+				# Build response models from (possibly existing) matches:
+				# easiest: query stored matches for this trip after optional persist
+				stored = db.execute(
+					select(Match).where(or_(Match.trip_a_id == trip.id, Match.trip_b_id == trip.id))
+				).scalars().all()
+				for m in stored:
+					if user_id not in (m.user_a_id, m.user_b_id):
+						continue
+					try:
+						all_details.append(_to_match_detail(m, user_id, db))
+					except HTTPException as ex:
+						# Skip stale/broken rows for resilience; do not fail the whole endpoint.
+						logger.warning("Skipping invalid match %s for user %s: %s", m.id, user_id, ex.detail)
+						continue
+
+			# Sort by score desc and paginate
+			all_details.sort(key=lambda d: float(d.score or 0.0), reverse=True)
+			details = all_details[skip: skip + limit]
+
+			# Comparisons within this response slice
+			if include_comparisons and details:
+				sorted_by_score = sorted(details, key=lambda d: float(d.score or 0.0), reverse=True)
+				index_by_id = {m.id: i for i, m in enumerate(sorted_by_score)}
+				n = len(sorted_by_score)
+				for d in details:
+					if not d.explanation:
+						continue
+					i = index_by_id.get(d.id)
+					if i is None:
+						continue
+					percentile = 100 if n == 1 else round(100.0 * (1.0 - (i / (n - 1))), 0)
+					base = d.explanation.why_this_match or "Strong overall compatibility."
+					d.explanation.why_this_match = f"{base} Ranked top {int(100 - percentile)}% among your current matches." if percentile < 100 else f"{base} Highest-ranked match in this set."
+
+			return details
+
+		cached = get_cached_my_matches(user_id, match_status, skip, limit, include_comparisons)
+		if cached is not None:
+			# Pydantic will coerce dicts into MatchDetailModel via response_model
+			return cached  # type: ignore[return-value]
+
 		query = select(Match).where(
 			or_(
 				Match.user_a_id == user_id,
@@ -286,8 +382,43 @@ def get_my_matches(
 		query = query.order_by(Match.created_at.desc()).offset(skip).limit(limit)
 		
 		matches = db.execute(query).scalars().all()
+
+		details: list[MatchDetailModel] = []
+		for match in matches:
+			try:
+				details.append(_to_match_detail(match, user_id, db))
+			except HTTPException as ex:
+				# Skip stale/broken rows for resilience; do not fail the whole endpoint.
+				logger.warning("Skipping invalid match %s for user %s: %s", match.id, user_id, ex.detail)
+				continue
+
+		# Comparative explainability: tell the user why THIS match stands out.
+		# We compute rank/percentile within the returned page (limit <= 100).
+		if include_comparisons and details:
+			sorted_by_score = sorted(details, key=lambda d: float(d.score or 0.0), reverse=True)
+			index_by_id = {m.id: i for i, m in enumerate(sorted_by_score)}
+			n = len(sorted_by_score)
+			for d in details:
+				if not d.explanation:
+					continue
+				i = index_by_id.get(d.id)
+				if i is None:
+					continue
+				# Percentile: top item ~100, bottom ~0 (stable for n=1).
+				percentile = 100 if n == 1 else round(100.0 * (1.0 - (i / (n - 1))), 0)
+				# Enrich why_this_match with relative positioning.
+				base = d.explanation.why_this_match or "Strong overall compatibility."
+				d.explanation.why_this_match = f"{base} Ranked top {int(100 - percentile)}% among your current matches." if percentile < 100 else f"{base} Highest-ranked match in this set."
 		
-		return [_to_match_detail(match, user_id, db) for match in matches]
+		# Cache the response payload (short TTL; invalidated implicitly).
+		try:
+			# mode="json" ensures enums/dates are serialized to API-safe primitives.
+			payload = [d.model_dump(mode="json") for d in details]
+			set_cached_my_matches(user_id, match_status, skip, limit, include_comparisons, payload)
+		except Exception:
+			pass
+
+		return details
 	
 	except HTTPException:
 		raise
@@ -423,6 +554,39 @@ def update_match_status(
 	
 	db.commit()
 	db.refresh(match)
+
+	# Record feedback + adapt weights when user accepts/rejects.
+	try:
+		# Load trips for feature snapshot
+		my_trip_id = _get_my_trip_id(match, user_id)
+		other_trip_id = _get_other_trip_id(match, user_id)
+		my_trip = db.execute(select(Trip).where(Trip.id == my_trip_id)).scalars().first()
+		other_trip = db.execute(select(Trip).where(Trip.id == other_trip_id)).scalars().first()
+		if my_trip and other_trip:
+			action = "rejected" if match.status == MatchStatus.REJECTED else "accepted" if match.status in (MatchStatus.USER_A_ACCEPTED, MatchStatus.USER_B_ACCEPTED, MatchStatus.BOTH_ACCEPTED) else None
+			if action:
+				record_match_feedback(db, user_id=user_id, match=match, my_trip=my_trip, other_trip=other_trip, action=action)
+				# Update user weights based on the components for this interaction
+				score = MatchService.calculate_score(my_trip, other_trip, weights=MatchWeights())
+				update_user_weights(
+					db,
+					user_id=user_id,
+					accepted=(action == "accepted"),
+					overlap_score=float(score.components.overlap),
+					interest_score=float(score.components.interest),
+					budget_score=float(score.components.budget),
+				)
+				db.commit()
+	except Exception:
+		# Never break status update due to learning subsystem
+		db.rollback()
+
+	# Best-effort cache invalidation (TTL is short, but this helps freshness)
+	try:
+		invalidate_user_match_caches(match.user_a_id)
+		invalidate_user_match_caches(match.user_b_id)
+	except Exception:
+		pass
 	
 	return _to_match_detail(match, user_id, db)
 

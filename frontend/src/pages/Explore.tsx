@@ -69,12 +69,23 @@ const Explore: React.FC = () => {
   const [interestSending, setInterestSending] = useState<string | null>(null)
   const [toast, setToast] = useState<string | null>(null)
   const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
+  const [searchParams, setSearchParams] = useSearchParams()
 
+  // Sync URL ?q= with search bar (from landing search or direct link)
   useEffect(() => {
     const q = searchParams.get('q')
-    if (q) setSearchQuery(q)
+    if (q != null && q !== searchQuery) setSearchQuery(q)
   }, [searchParams])
+
+  // Keep URL in sync when user types in search bar
+  const handleSearchChange = (value: string) => {
+    setSearchQuery(value)
+    if (value.trim()) {
+      setSearchParams({ q: value.trim() }, { replace: true })
+    } else {
+      setSearchParams({}, { replace: true })
+    }
+  }
 
   const isLoggedIn = () => !!localStorage.getItem('routed_token')
 
@@ -139,15 +150,37 @@ const Explore: React.FC = () => {
   }, [])
 
   /* ── Filter trips by search ── */
-  let filtered = searchQuery.trim()
-    ? trips.filter(
-        (t) =>
-          (t.fromPlace?.toLowerCase().includes(searchQuery.toLowerCase()) ?? false) ||
-          (t.toPlace?.toLowerCase().includes(searchQuery.toLowerCase()) ?? false) ||
-          (t.description?.toLowerCase().includes(searchQuery.toLowerCase()) ?? false) ||
-          t.interests.some((tag) => tag.toLowerCase().includes(searchQuery.toLowerCase())),
-      )
-    : trips
+  const searchLower = searchQuery.trim().toLowerCase()
+  const searchTokens = searchLower
+    ? searchLower.split(/[\s,]+/).filter((s) => s.length >= 2)
+    : []
+
+  const tripMatchesSearch = (t: TripItem) => {
+    if (!searchLower) return true
+    const from = (t.fromPlace ?? '').toLowerCase()
+    const to = (t.toPlace ?? '').toLowerCase()
+    const desc = (t.description ?? '').toLowerCase()
+    // Full string: trip field contains search, or search contains trip place (e.g. "Manhattan, NY, USA" contains "Manhattan, NY")
+    if (
+      from.includes(searchLower) ||
+      to.includes(searchLower) ||
+      desc.includes(searchLower) ||
+      searchLower.includes(from) ||
+      searchLower.includes(to) ||
+      t.interests.some((tag) => tag.toLowerCase().includes(searchLower))
+    )
+      return true
+    // Token match: any search token appears in any place/description/interests
+    if (searchTokens.length > 0) {
+      const anyTokenMatches =
+        searchTokens.some((tok) => from.includes(tok) || to.includes(tok) || desc.includes(tok)) ||
+        searchTokens.some((tok) => t.interests.some((tag) => tag.toLowerCase().includes(tok)))
+      if (anyTokenMatches) return true
+    }
+    return false
+  }
+
+  let filtered = searchQuery.trim() ? trips.filter(tripMatchesSearch) : trips
 
   /* ── Plan similar trip → pre-fill Dashboard form ── */
   const planSimilarTrip = (trip: TripItem) => {
@@ -239,7 +272,7 @@ const Explore: React.FC = () => {
         <div className="absolute -top-16 -right-16 w-56 h-56 bg-white/10 rounded-full blur-3xl" />
         <div className="absolute -bottom-12 -left-12 w-44 h-44 bg-white/10 rounded-full blur-2xl" />
 
-        <div className="max-w-6xl mx-auto relative text-center">
+        <div className="max-w-[1400px] mx-auto relative text-center px-4 sm:px-6 lg:px-8">
           <motion.div {...fadeUp(0)}>
             {isLoggedIn() && (
               <Link to="/dashboard" className="inline-flex items-center gap-2 text-brand-100 hover:text-white text-sm font-medium mb-4 transition">
@@ -256,19 +289,18 @@ const Explore: React.FC = () => {
       </div>
 
       {/* ── Search bar (overlapping hero) ── */}
-      <div className="max-w-6xl mx-auto px-4 md:px-8 -mt-8">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 -mt-8">
         <motion.div {...fadeUp(0.1)} className="bg-white/90 backdrop-blur-md rounded-2xl shadow-lg border border-gray-200/60 p-4 flex items-center gap-3">
           <svg xmlns="http://www.w3.org/2000/svg" className="w-5 h-5 text-gray-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => { if (isLoggedIn()) setSearchQuery(e.target.value); else setShowAuthModal(true) }}
-            onFocus={() => { if (!isLoggedIn()) setShowAuthModal(true) }}
+            onChange={(e) => handleSearchChange(e.target.value)}
             placeholder="Search trips by place, description, or interests…"
             className="flex-1 bg-transparent text-sm text-gray-900 placeholder-gray-400 focus:outline-none"
           />
           {searchQuery && (
-            <button onClick={() => setSearchQuery('')} className="text-xs text-gray-400 hover:text-gray-600 transition">
+            <button onClick={() => handleSearchChange('')} className="text-xs text-gray-400 hover:text-gray-600 transition">
               Clear
             </button>
           )}
@@ -279,7 +311,7 @@ const Explore: React.FC = () => {
       </div>
 
       {/* ── Stats bar ── */}
-      <div className="max-w-6xl mx-auto px-4 md:px-8 mt-4">
+      <div className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 mt-4">
         <motion.div {...fadeUp(0.15)} className="flex flex-wrap items-center gap-4">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-brand-600 bg-brand-50 px-3 py-1.5 rounded-lg">
             ✈️ {trips.length} trip{trips.length !== 1 ? 's' : ''} to explore
@@ -297,7 +329,7 @@ const Explore: React.FC = () => {
       </div>
 
       {/* ── Content ── */}
-      <main className="max-w-6xl mx-auto px-4 md:px-8 py-6 pb-28">
+      <main className="max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-6 pb-28">
         {loading ? (
           <div className="flex items-center justify-center py-20">
             <div className="w-8 h-8 border-4 border-brand-200 border-t-brand-500 rounded-full animate-spin" />
@@ -392,41 +424,37 @@ const Explore: React.FC = () => {
                     )}
 
                     <div className="flex items-center gap-3 pt-3 border-t border-gray-100">
-                      {/* View More */}
+                      {/* View More — anyone can open; interactions require login */}
                       <button
-                        onClick={() => requireAuth(() => setSelectedTrip(trip))}
+                        onClick={() => setSelectedTrip(trip)}
                         className="text-xs text-gray-500 hover:text-brand-600 font-semibold transition"
                       >
                         View More
                       </button>
-                      {/* Plan a similar trip — only when logged in */}
-                      {isLoggedIn() && (
-                        <>
-                          <span className="text-gray-200">|</span>
-                          <button
-                            onClick={() => planSimilarTrip(trip)}
-                            className="text-xs text-brand-600 hover:text-brand-700 font-semibold transition"
-                          >
-                            Plan a similar trip →
-                          </button>
-                        </>
-                      )}
-                      <span className="flex-1" />
-                      {/* Shortlist button — only when signed in */}
-                      {isLoggedIn() && (
+                      {/* Plan a similar trip — show to all; sign-in modal if not logged in */}
+                      <>
+                        <span className="text-gray-200">|</span>
                         <button
-                          onClick={() => toggleShortlist(trip)}
-                          className={`text-lg transition-transform hover:scale-125 ${isShortlisted ? 'drop-shadow-sm' : 'opacity-40 hover:opacity-80'}`}
-                          title={isShortlisted ? 'Remove from shortlist' : 'Add to shortlist'}
+                          onClick={() => requireAuth(() => planSimilarTrip(trip))}
+                          className="text-xs text-brand-600 hover:text-brand-700 font-semibold transition"
                         >
-                          {isShortlisted ? '⭐' : '☆'}
+                          Plan a similar trip →
                         </button>
-                      )}
-                      {/* I'm Interested — only when signed in & NOT own trip */}
-                      {isLoggedIn() && !isOwnTrip && (
+                      </>
+                      <span className="flex-1" />
+                      {/* Shortlist — show to all; sign-in modal if not logged in */}
+                      <button
+                        onClick={() => requireAuth(() => toggleShortlist(trip))}
+                        className={`text-lg transition-transform hover:scale-125 ${isShortlisted ? 'drop-shadow-sm' : 'opacity-40 hover:opacity-80'}`}
+                        title={isShortlisted ? 'Remove from shortlist' : 'Add to shortlist'}
+                      >
+                        {isShortlisted ? '⭐' : '☆'}
+                      </button>
+                      {/* I'm Interested — show when not own trip; sign-in modal if not logged in */}
+                      {!isOwnTrip && (
                         <button
                           disabled={isSendingInterest}
-                          onClick={() => handleShowInterest(trip)}
+                          onClick={() => requireAuth(() => handleShowInterest(trip))}
                           className={`text-xs font-semibold px-2.5 py-1 rounded-full transition-all ${
                             isInterested
                               ? 'bg-pink-100 text-pink-600 border border-pink-200'
@@ -569,22 +597,20 @@ const Explore: React.FC = () => {
                   >
                     Close
                   </button>
-                  {isLoggedIn() && (
-                    <button
-                      onClick={() => toggleShortlist(selectedTrip)}
-                      className={`px-4 py-2.5 text-sm rounded-xl font-medium transition-all ${
-                        shortlistedIds.has(selectedTrip.id)
-                          ? 'bg-amber-100 text-amber-700 border border-amber-200'
-                          : 'border border-gray-200 text-gray-600 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-200'
-                      }`}
-                    >
-                      {shortlistedIds.has(selectedTrip.id) ? '⭐ Shortlisted' : '☆ Shortlist'}
-                    </button>
-                  )}
-                  {isLoggedIn() && !(getCurrentUser() && selectedTrip.userId === getCurrentUser().id) && (
+                  <button
+                    onClick={() => requireAuth(() => toggleShortlist(selectedTrip))}
+                    className={`px-4 py-2.5 text-sm rounded-xl font-medium transition-all ${
+                      shortlistedIds.has(selectedTrip.id)
+                        ? 'bg-amber-100 text-amber-700 border border-amber-200'
+                        : 'border border-gray-200 text-gray-600 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-200'
+                    }`}
+                  >
+                    {shortlistedIds.has(selectedTrip.id) ? '⭐ Shortlisted' : '☆ Shortlist'}
+                  </button>
+                  {!(getCurrentUser() && selectedTrip.userId === getCurrentUser().id) && (
                     <button
                       disabled={interestSending === selectedTrip.id}
-                      onClick={() => handleShowInterest(selectedTrip)}
+                      onClick={() => requireAuth(() => handleShowInterest(selectedTrip))}
                       className={`px-4 py-2.5 text-sm rounded-xl font-medium transition-all ${
                         interestedTripIds.has(selectedTrip.id)
                           ? 'bg-pink-100 text-pink-600 border border-pink-200'
@@ -594,20 +620,20 @@ const Explore: React.FC = () => {
                       {interestedTripIds.has(selectedTrip.id) ? '❤️ Interested' : '🤍 I\'m Interested'}
                     </button>
                   )}
-                  {isLoggedIn() && (
-                    <motion.button
-                      whileHover={{ scale: 1.03 }}
-                      whileTap={{ scale: 0.97 }}
-                      onClick={() => {
+                  <motion.button
+                    whileHover={{ scale: 1.03 }}
+                    whileTap={{ scale: 0.97 }}
+                    onClick={() =>
+                      requireAuth(() => {
                         const trip = selectedTrip
                         setSelectedTrip(null)
                         planSimilarTrip(trip)
-                      }}
-                      className="flex-1 px-5 py-2.5 text-sm rounded-xl bg-gradient-to-r from-brand-500 to-brand-600 text-white font-semibold shadow-md hover:shadow-lg transition-all"
-                    >
-                      ✈️ Plan a Similar Trip
-                    </motion.button>
-                  )}
+                      })
+                    }
+                    className="flex-1 px-5 py-2.5 text-sm rounded-xl bg-gradient-to-r from-brand-500 to-brand-600 text-white font-semibold shadow-md hover:shadow-lg transition-all"
+                  >
+                    ✈️ Plan a Similar Trip
+                  </motion.button>
                 </div>
               </div>
             </motion.div>

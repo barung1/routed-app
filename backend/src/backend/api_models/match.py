@@ -34,6 +34,12 @@ class MatchExplanation(BaseModel):
 	shared_interests: list[str] = []
 	overlap_days: int = 0
 	budget_similarity: float = 0.0
+	# v2 explainability: interpretable score components (0-100 each)
+	score_components: dict[str, float] | None = None
+	# The normalized weights used to combine components (sums to 1.0)
+	score_weights: dict[str, float] | None = None
+	# High-level “why this one” summary (optional)
+	why_this_match: str | None = None
 
 
 class LocationBasic(BaseModel):

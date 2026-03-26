@@ -1,19 +1,66 @@
 """
 Match Service - Business logic for trip matching and compatibility scoring.
 
-This service provides a flexible and extensible framework for matching trips
-based on various criteria. New matching rules and scoring algorithms can be
-easily added without modifying the trip routes.
+This service provides a flexible and extensible framework for matching trips.
+
+Core concepts:
+- Candidate retrieval: narrow the universe of potential matches cheaply (SQL)
+- Scoring: compute component scores and combine via weights
+- Ranking: order candidates for presentation (score + recency + diversity, etc.)
+- Persistence: store Match rows idempotently
 """
 
-from datetime import date
-from typing import List, Tuple, Optional
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import List, Tuple, Optional, Iterable
 from uuid import UUID
-from sqlalchemy import select
+
+from sqlalchemy import select, and_, or_
 from sqlalchemy.orm import Session, selectinload
 
 from backend.models.match import Match, MatchStatus
 from backend.models.trip import Trip, TripStatus
+
+
+@dataclass(frozen=True)
+class MatchWeights:
+	overlap: float = 0.30
+	interest: float = 0.40
+	budget: float = 0.30
+
+	def normalized(self) -> "MatchWeights":
+		s = float(self.overlap + self.interest + self.budget)
+		if s <= 0:
+			return MatchWeights()
+		return MatchWeights(self.overlap / s, self.interest / s, self.budget / s)
+
+
+@dataclass(frozen=True)
+class MatchComponentScores:
+	overlap: float
+	interest: float
+	budget: float
+
+	def as_dict(self) -> dict[str, float]:
+		return {"overlap": self.overlap, "interest": self.interest, "budget": self.budget}
+
+
+@dataclass(frozen=True)
+class MatchScoreResult:
+	total: float
+	components: MatchComponentScores
+	weights: MatchWeights
+
+
+@dataclass(frozen=True)
+class RankedCandidate:
+	other_trip: Trip
+	match_start: date
+	match_end: date
+	score: MatchScoreResult
+	rank_score: float
 
 
 class MatchService:
@@ -122,15 +169,30 @@ class MatchService:
 		EXTENSIBILITY: Adjust the query to pre-filter candidates
 		(e.g., by date range, region, tags, etc.)
 		"""
-		potential_matches = db.execute(
-			select(Trip)
-			.where(
-				Trip.location_id == trip.location_id,
-				Trip.status == TripStatus.PLANNED,
-				Trip.id != trip.id,
-			)
-			.options(selectinload(Trip.user))
-		).scalars().all()
+		# Baseline prefilter (cheap SQL): same location + PLANNED + not self + date overlap
+		# Date overlap in SQL reduces candidate set size significantly at scale.
+		base_filters = [
+			Trip.location_id == trip.location_id,
+			Trip.status == TripStatus.PLANNED,
+			Trip.id != trip.id,
+			Trip.start_date.is_not(None),
+			Trip.end_date.is_not(None),
+			Trip.start_date <= trip.end_date,
+			Trip.end_date >= trip.start_date,
+		]
+
+		# Optional budget prefilter: if budgets exist, keep candidates in a loose band.
+		# This is a scalability optimization; final compatibility is computed in scoring.
+		if trip.budget is not None and trip.budget > 0:
+			lo = trip.budget * 0.5
+			hi = trip.budget * 1.5
+			base_filters.append(or_(Trip.budget.is_(None), and_(Trip.budget >= lo, Trip.budget <= hi)))
+
+		potential_matches = (
+			db.execute(select(Trip).where(*base_filters).options(selectinload(Trip.user)))
+			.scalars()
+			.all()
+		)
 		
 		return potential_matches
 	
@@ -215,8 +277,8 @@ class MatchService:
 		# Calculate overlap period
 		match_start, match_end = MatchService._get_overlap_dates(trip_a, trip_b)
 		
-		# Calculate compatibility score
-		score = MatchService._calculate_match_score(trip_a, trip_b)
+		# Calculate compatibility score (with component breakdown)
+		score_result = MatchService.calculate_score(trip_a, trip_b)
 		
 		# Create new match
 		new_match = Match(
@@ -228,7 +290,7 @@ class MatchService:
 			match_start=match_start,
 			match_end=match_end,
 			status=MatchStatus.PENDING,
-			score=score,
+			score=score_result.total,
 		)
 		db.add(new_match)
 		return True
@@ -236,7 +298,11 @@ class MatchService:
 	# ==================== Scoring System ====================
 	
 	@staticmethod
-	def _calculate_match_score(trip_a: Trip, trip_b: Trip) -> float:
+	def calculate_score(
+		trip_a: Trip,
+		trip_b: Trip,
+		weights: MatchWeights | None = None,
+	) -> MatchScoreResult:
 		"""
 		Calculate a compatibility score for two matched trips.
 
@@ -254,16 +320,69 @@ class MatchService:
 		  adding a category hierarchy bonus via [:IS_A]->[:InterestCategory].
 		  This is the core AtlasAI-style graph reasoning step.
 		"""
-		overlap_score  = MatchService._calculate_overlap_score(trip_a, trip_b)
-		interest_score = MatchService._calculate_interest_score(trip_a, trip_b)
-		budget_score   = MatchService._calculate_budget_score(trip_a, trip_b)
+		w = (weights or MatchWeights()).normalized()
+
+		components = MatchComponentScores(
+			overlap=MatchService._calculate_overlap_score(trip_a, trip_b),
+			interest=MatchService._calculate_interest_score(trip_a, trip_b),
+			budget=MatchService._calculate_budget_score(trip_a, trip_b),
+		)
 
 		total = (
-			overlap_score  * 0.30 +
-			interest_score * 0.40 +
-			budget_score   * 0.30
+			components.overlap * w.overlap +
+			components.interest * w.interest +
+			components.budget * w.budget
 		)
-		return round(min(max(total, 0.0), 100.0), 2)
+		total = round(min(max(total, 0.0), 100.0), 2)
+		return MatchScoreResult(total=total, components=components, weights=w)
+
+	@staticmethod
+	def rank_candidates(
+		trip: Trip,
+		candidates: Iterable[Trip],
+		weights: MatchWeights | None = None,
+		now: datetime | None = None,
+	) -> list[RankedCandidate]:
+		"""
+		Compute scores and apply a simple ranking layer.
+
+		Ranking (v1):
+		- Primary: score.total
+		- Secondary: light recency boost for newly-created trips (if available)
+
+		This is intentionally simple; we’ll extend with diversity/personalization.
+		"""
+		if now is None:
+			now = datetime.utcnow()
+
+		ranked: list[RankedCandidate] = []
+		for other in candidates:
+			if not MatchService._should_match(trip, other):
+				continue
+			match_start, match_end = MatchService._get_overlap_dates(trip, other)
+			score = MatchService.calculate_score(trip, other, weights=weights)
+
+			# Recency boost: if Trip has a created_at field, use it; otherwise 0.
+			recency_boost = 0.0
+			created_at = getattr(other, "created_at", None)
+			if isinstance(created_at, datetime):
+				age_days = max(0.0, (now - created_at).total_seconds() / 86400.0)
+				# 0..5 points, decays over ~14 days
+				recency_boost = max(0.0, 5.0 * (1.0 - min(age_days / 14.0, 1.0)))
+
+			rank_score = score.total + recency_boost
+			ranked.append(
+				RankedCandidate(
+					other_trip=other,
+					match_start=match_start,
+					match_end=match_end,
+					score=score,
+					rank_score=round(rank_score, 2),
+				)
+			)
+
+		ranked.sort(key=lambda c: (c.rank_score, c.score.total), reverse=True)
+		return ranked
 
 	@staticmethod
 	def _calculate_overlap_score(trip_a: Trip, trip_b: Trip) -> float:
